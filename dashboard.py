@@ -2,31 +2,30 @@ import sqlite3
 import pandas as pd
 import streamlit as st 
 
+# 1. Page Config MUST be the absolute first Streamlit command
 st.set_page_config(page_title="🍴 Food Waste Management Portal", layout="wide")
-conn = sqlite3.connect("food_donation.db")
+
+# 2. Database connection
+conn = sqlite3.connect("food_donation.db", check_same_thread=False)
 cursor = conn.cursor()
 
-cursor.execute("PRAGMA table_info(claims);")
-columns = cursor.fetchall()
-for col in columns:
-    print(col)
+# 3. Cache the data loading so it ONLY runs once, not on every click
+@st.cache_data
+def initialize_database():
+    providers = pd.read_csv('providers_data (2).csv')
+    receivers = pd.read_csv('receivers_data (1).csv')
+    food_listings = pd.read_csv('food_listings_data.csv')
+    claims = pd.read_csv('claims_data (1).csv')
 
-providers = pd.read_csv('/Users/dathril/Desktop/localfoodwaste_managementproject/providers_data (2).csv')
-receivers = pd.read_csv('/Users/dathril/Desktop/localfoodwaste_managementproject/receivers_data (1).csv')
-food_listings = pd.read_csv('/Users/dathril/Desktop/localfoodwaste_managementproject/food_listings_data.csv')
-claims = pd.read_csv('/Users/dathril/Desktop/localfoodwaste_managementproject/claims_data (1).csv')
+    providers.to_sql("providers", conn, if_exists="replace", index=False)
+    receivers.to_sql("receivers", conn, if_exists="replace", index=False)
+    food_listings.to_sql("food_listings", conn, if_exists="replace", index=False)
+    claims.to_sql("claims", conn, if_exists="replace", index=False)
 
-providers.to_sql("providers", conn, if_exists="replace", index=False)
-receivers.to_sql("receivers", conn, if_exists="replace", index=False)
-food_listings.to_sql("food_listings", conn, if_exists="replace", index=False)
-claims.to_sql("claims", conn, if_exists="replace", index=False)
+# Run the database setup once
+initialize_database()
 
-
-tables = pd.read_sql_query("SELECT name FROM sqlite_master WHERE type='table';", conn)
-print(tables)
-
-st.set_page_config(page_title="🍴 Food Waste Management Portal", layout="wide")
-
+# 4. App UI Elements
 st.title("🍴 Local Food Waste Management Dashboard")
 
 # Sidebar navigation
@@ -72,7 +71,7 @@ elif choice == "Insights":
         "3️⃣ Food Contribution by Provider Type": {
             "query": """
             SELECT p.type AS provider_type, SUM(f.quantity) AS total_contribution
-            FROM providers p
+            (select text) FROM providers p
             JOIN food_listings f ON p.provider_id = f.provider_id
             GROUP BY p.type
             ORDER BY total_contribution DESC;
@@ -132,7 +131,7 @@ elif choice == "Insights":
             FROM claims c
             JOIN food_listings f ON f.food_id = c.food_id
             JOIN providers p ON p.provider_id = f.provider_id
-            WHERE c.Status = "successful"
+            WHERE c.Status = 'successful'
             GROUP BY p.provider_id
             ORDER BY successful_claims DESC
             LIMIT 1;
