@@ -14,7 +14,9 @@ from db import (
     create_claim,
     create_connection,
     delete_food_listing,
+    get_city_supply_demand,
     get_distinct_values,
+    get_rescue_summary,
     initialize_database,
     run_query,
     update_claim_status,
@@ -45,18 +47,20 @@ def render_overview(conn: sqlite3.Connection) -> None:
         """,
     ).iloc[0]
 
+    rescue = get_rescue_summary(conn)
     completion_rate = (
         (kpis["completed_claims"] / kpis["total_claims"] * 100.0)
         if kpis["total_claims"] > 0
         else 0.0
     )
 
-    col1, col2, col3, col4, col5 = st.columns(5)
+    col1, col2, col3, col4, col5, col6 = st.columns(6)
     col1.metric("Providers", f"{int(kpis['total_providers']):,}")
     col2.metric("Receivers", f"{int(kpis['total_receivers']):,}")
     col3.metric("Total Food Units", f"{int(kpis['total_food_qty']):,}")
-    col4.metric("Total Claims", f"{int(kpis['total_claims']):,}")
-    col5.metric("Completion Rate", f"{completion_rate:.1f}%")
+    col4.metric("Rescued Units", f"{rescue['rescued_units']:,}", f"{rescue['rescue_rate_pct']}% rate")
+    col5.metric("Total Claims", f"{int(kpis['total_claims']):,}")
+    col6.metric("Claim Completion", f"{completion_rate:.1f}%")
 
     st.divider()
 
@@ -197,6 +201,53 @@ def render_filtered_table(
         label="⬇️ Download filtered CSV",
         data=df.to_csv(index=False).encode("utf-8"),
         file_name=filename,
+        mime="text/csv",
+    )
+
+
+def render_supply_demand(conn: sqlite3.Connection) -> None:
+    """Render city-level supply vs. demand and unclaimed surplus gap."""
+    st.subheader("🏙️ City Supply vs. Demand Gap")
+    df = get_city_supply_demand(conn)
+    if df.empty:
+        st.info("No city supply/demand data available.")
+        return
+
+    top_n = st.slider("Top Cities to Chart (by Supply)", min_value=5, max_value=30, value=15)
+    top_df = df.head(top_n).melt(
+        id_vars=["City"],
+        value_vars=["total_supplied", "total_claimed"],
+        var_name="Metric",
+        value_name="Units",
+    )
+    top_df["Metric"] = top_df["Metric"].map(
+        {"total_supplied": "Supplied Units", "total_claimed": "Claimed Units (Completed)"}
+    )
+
+    chart = (
+        alt.Chart(top_df)
+        .mark_bar()
+        .encode(
+            x=alt.X("City:N", sort="-y", title="City"),
+            y=alt.Y("Units:Q", title="Food Units"),
+            xOffset="Metric:N",
+            color=alt.Color("Metric:N", title="Metric"),
+            tooltip=["City", "Metric", "Units"],
+        )
+    )
+    st.altair_chart(chart, use_container_width=True)
+
+    search = st.text_input("Filter by City", "")
+    view_df = (
+        df[df["City"].str.contains(search.strip(), case=False, na=False)]
+        if search.strip()
+        else df
+    )
+    st.dataframe(view_df, use_container_width=True)
+    st.download_button(
+        label="⬇️ Download Supply vs. Demand CSV",
+        data=view_df.to_csv(index=False).encode("utf-8"),
+        file_name="city_supply_demand.csv",
         mime="text/csv",
     )
 
@@ -434,6 +485,7 @@ def main() -> None:
 
     menu = [
         "Overview",
+        "Supply vs. Demand",
         "Providers",
         "Receivers",
         "Food Listings",
@@ -446,6 +498,8 @@ def main() -> None:
 
     if choice == "Overview":
         render_overview(conn)
+    elif choice == "Supply vs. Demand":
+        render_supply_demand(conn)
     elif choice == "Providers":
         render_filtered_table(
             conn,

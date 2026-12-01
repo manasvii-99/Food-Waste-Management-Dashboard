@@ -358,3 +358,78 @@ def delete_food_listing(
     conn.execute("DELETE FROM food_listings WHERE Food_ID = ?;", (int(food_id),))
     conn.commit()
     return deleted_claims
+
+
+def get_city_supply_demand(conn: sqlite3.Connection) -> pd.DataFrame:
+    """Compare donated food supply and completed claims/receivers per city."""
+    query = """
+    WITH city_supply AS (
+        SELECT Location AS City,
+               COUNT(Food_ID) AS total_listings,
+               COALESCE(SUM(Quantity), 0) AS total_supplied
+        FROM food_listings
+        GROUP BY Location
+    ),
+    city_receivers AS (
+        SELECT City, COUNT(Receiver_ID) AS total_receivers
+        FROM receivers
+        GROUP BY City
+    ),
+    city_claimed AS (
+        SELECT f.Location AS City,
+               COUNT(c.Claim_ID) AS completed_claims,
+               COALESCE(SUM(f.Quantity), 0) AS total_claimed
+        FROM claims c
+        JOIN food_listings f ON c.Food_ID = f.Food_ID
+        WHERE c.Status = 'Completed'
+        GROUP BY f.Location
+    ),
+    all_cities AS (
+        SELECT City FROM city_supply
+        UNION
+        SELECT City FROM city_receivers
+    )
+    SELECT a.City,
+           COALESCE(s.total_listings, 0) AS total_listings,
+           COALESCE(s.total_supplied, 0) AS total_supplied,
+           COALESCE(r.total_receivers, 0) AS total_receivers,
+           COALESCE(cl.completed_claims, 0) AS completed_claims,
+           COALESCE(cl.total_claimed, 0) AS total_claimed,
+           COALESCE(s.total_supplied, 0) - COALESCE(cl.total_claimed, 0) AS unclaimed_gap
+    FROM all_cities a
+    LEFT JOIN city_supply s ON a.City = s.City
+    LEFT JOIN city_receivers r ON a.City = r.City
+    LEFT JOIN city_claimed cl ON a.City = cl.City
+    ORDER BY total_supplied DESC, total_receivers DESC, a.City ASC;
+    """
+    return run_query(conn, query)
+
+
+def get_rescue_summary(conn: sqlite3.Connection) -> dict[str, float | int]:
+    """Return overall food units listed, rescued (completed claims), and rescue rate."""
+    row = run_query(
+        conn,
+        """
+        SELECT
+            (SELECT COALESCE(SUM(Quantity), 0) FROM food_listings) AS total_listed_units,
+            (
+                SELECT COALESCE(SUM(f.Quantity), 0)
+                FROM food_listings f
+                WHERE EXISTS (
+                    SELECT 1 FROM claims c
+                    WHERE c.Food_ID = f.Food_ID AND c.Status = 'Completed'
+                )
+            ) AS rescued_units;
+        """,
+    ).iloc[0]
+    listed = int(row["total_listed_units"])
+    rescued = int(row["rescued_units"])
+    unrescued = max(listed - rescued, 0)
+    rate = (rescued / listed * 100.0) if listed > 0 else 0.0
+    return {
+        "total_listed_units": listed,
+        "rescued_units": rescued,
+        "unrescued_units": unrescued,
+        "rescue_rate_pct": round(rate, 1),
+    }
+
