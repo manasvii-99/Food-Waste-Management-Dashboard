@@ -1,35 +1,24 @@
 import sqlite3
 from datetime import date
-from pathlib import Path
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 
-BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "food_donation.db"
-DATA_DIR = BASE_DIR / "data"
-
-CSV_TABLES = {
-    "providers": DATA_DIR / "providers.csv",
-    "receivers": DATA_DIR / "receivers.csv",
-    "food_listings": DATA_DIR / "food_listings.csv",
-    "claims": DATA_DIR / "claims.csv",
-}
-
-INDEX_STATEMENTS = [
-    "CREATE INDEX IF NOT EXISTS idx_providers_id ON providers(Provider_ID);",
-    "CREATE INDEX IF NOT EXISTS idx_providers_city ON providers(City);",
-    "CREATE INDEX IF NOT EXISTS idx_receivers_id ON receivers(Receiver_ID);",
-    "CREATE INDEX IF NOT EXISTS idx_receivers_city ON receivers(City);",
-    "CREATE INDEX IF NOT EXISTS idx_food_id ON food_listings(Food_ID);",
-    "CREATE INDEX IF NOT EXISTS idx_food_provider ON food_listings(Provider_ID);",
-    "CREATE INDEX IF NOT EXISTS idx_food_location ON food_listings(Location);",
-    "CREATE INDEX IF NOT EXISTS idx_claims_id ON claims(Claim_ID);",
-    "CREATE INDEX IF NOT EXISTS idx_claims_food ON claims(Food_ID);",
-    "CREATE INDEX IF NOT EXISTS idx_claims_receiver ON claims(Receiver_ID);",
-    "CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(Status);",
-]
+from db import (
+    INSIGHTS_QUERIES,
+    add_food_listing,
+    add_provider,
+    add_receiver,
+    count_linked_claims,
+    create_claim,
+    create_connection,
+    delete_food_listing,
+    get_distinct_values,
+    initialize_database,
+    run_query,
+    update_claim_status,
+)
 
 st.set_page_config(page_title="🍴 Food Waste Management Portal", layout="wide")
 
@@ -37,38 +26,7 @@ st.set_page_config(page_title="🍴 Food Waste Management Portal", layout="wide"
 @st.cache_resource
 def get_connection() -> sqlite3.Connection:
     """Return a cached SQLite connection."""
-    return sqlite3.connect(DB_PATH, check_same_thread=False)
-
-
-def initialize_database(conn: sqlite3.Connection) -> None:
-    """Create missing tables from CSVs and ensure performance indexes exist."""
-    existing = {
-        row[0]
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table';"
-        ).fetchall()
-    }
-    for table_name, csv_path in CSV_TABLES.items():
-        if table_name not in existing:
-            df = pd.read_csv(csv_path)
-            df.to_sql(table_name, conn, if_exists="replace", index=False)
-
-    for stmt in INDEX_STATEMENTS:
-        conn.execute(stmt)
-    conn.commit()
-
-
-def run_query(conn: sqlite3.Connection, query: str, params: tuple = ()) -> pd.DataFrame:
-    """Execute a parameterized SQL read query and return a DataFrame."""
-    return pd.read_sql_query(query, conn, params=params)
-
-
-def get_distinct_values(conn: sqlite3.Connection, table: str, column: str) -> list[str]:
-    """Return sorted non-null distinct values for a whitelisted table/column."""
-    rows = conn.execute(
-        f"SELECT DISTINCT {column} FROM {table} WHERE {column} IS NOT NULL ORDER BY {column};"
-    ).fetchall()
-    return [row[0] for row in rows]
+    return create_connection()
 
 
 def render_overview(conn: sqlite3.Connection) -> None:
@@ -282,17 +240,20 @@ def render_expiry_tracker(conn: sqlite3.Connection) -> None:
 
     st.markdown("#### Priority Listings (Sorted by Earliest Expiry)")
     priority = valid[valid["days_remaining"] <= window_days].sort_values("days_remaining")
-    st.dataframe(
-        priority.drop(columns=["parsed_expiry"]),
-        use_container_width=True,
-    )
+    st.dataframe(priority.drop(columns=["parsed_expiry"]), use_container_width=True)
 
 
 def render_manage_data(conn: sqlite3.Connection) -> None:
-    """Provide forms to add food listings, update claim status, or delete listings."""
-    st.subheader("🛠️ Manage Listings & Claims")
-    tab_add, tab_claim, tab_delete = st.tabs(
-        ["➕ Add Food Listing", "🔄 Update Claim Status", "🗑️ Delete Food Listing"]
+    """Provide forms for CRUD operations across listings, claims, providers, and receivers."""
+    st.subheader("🛠️ Manage Listings, Claims & Partners")
+    tab_add, tab_new_claim, tab_claim, tab_partner, tab_delete = st.tabs(
+        [
+            "➕ Add Listing",
+            "🤝 Create Claim",
+            "🔄 Update Claim Status",
+            "👥 Add Provider / Receiver",
+            "🗑️ Delete Listing",
+        ]
     )
 
     with tab_add:
@@ -303,7 +264,7 @@ def render_manage_data(conn: sqlite3.Connection) -> None:
             st.warning("No providers found.")
         else:
             provider_map = {
-                f"{row.Provider_ID} - {row.Name} ({row.City})": row
+                f"{row.Provider_ID} - {row.Name} ({row.City})": row.Provider_ID
                 for row in providers.itertuples()
             }
             with st.form("add_food_form"):
@@ -317,37 +278,52 @@ def render_manage_data(conn: sqlite3.Connection) -> None:
                 meal_type = col4.selectbox(
                     "Meal Type", ["Breakfast", "Lunch", "Dinner", "Snacks"]
                 )
-                submitted = st.form_submit_button("Add Listing")
-
-                if submitted:
+                if st.form_submit_button("Add Listing"):
                     if not food_name.strip():
                         st.error("Food Name is required.")
                     else:
-                        prov = provider_map[selected_label]
-                        next_id = conn.execute(
-                            "SELECT COALESCE(MAX(Food_ID), 0) + 1 FROM food_listings;"
-                        ).fetchone()[0]
                         expiry_str = f"{expiry.month}/{expiry.day}/{expiry.year}"
-                        conn.execute(
-                            """
-                            INSERT INTO food_listings
-                            (Food_ID, Food_Name, Quantity, Expiry_Date, Provider_ID, Provider_Type, Location, Food_Type, Meal_Type)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
-                            """,
-                            (
-                                next_id,
-                                food_name.strip(),
-                                int(quantity),
-                                expiry_str,
-                                int(prov.Provider_ID),
-                                prov.Type,
-                                prov.City,
-                                food_type,
-                                meal_type,
-                            ),
+                        new_id = add_food_listing(
+                            conn,
+                            provider_id=int(provider_map[selected_label]),
+                            food_name=food_name,
+                            quantity=int(quantity),
+                            expiry_str=expiry_str,
+                            food_type=food_type,
+                            meal_type=meal_type,
                         )
-                        conn.commit()
-                        st.success(f"Added listing #{next_id}: {food_name.strip()}")
+                        st.success(f"Added listing #{new_id}: {food_name.strip()}")
+
+    with tab_new_claim:
+        listings = run_query(
+            conn, "SELECT Food_ID, Food_Name, Quantity, Location FROM food_listings ORDER BY Food_ID;"
+        )
+        receivers = run_query(
+            conn, "SELECT Receiver_ID, Name, City FROM receivers ORDER BY Receiver_ID;"
+        )
+        if listings.empty or receivers.empty:
+            st.warning("Both food listings and receivers are required to create a claim.")
+        else:
+            food_map = {
+                f"#{row.Food_ID} - {row.Food_Name} ({row.Quantity} units, {row.Location})": row.Food_ID
+                for row in listings.itertuples()
+            }
+            recv_map = {
+                f"#{row.Receiver_ID} - {row.Name} ({row.City})": row.Receiver_ID
+                for row in receivers.itertuples()
+            }
+            with st.form("create_claim_form"):
+                food_label = st.selectbox("Food Listing", list(food_map.keys()))
+                recv_label = st.selectbox("Receiver", list(recv_map.keys()))
+                status = st.selectbox("Initial Status", ["Pending", "Completed"])
+                if st.form_submit_button("Create Claim"):
+                    cid = create_claim(
+                        conn,
+                        food_id=int(food_map[food_label]),
+                        receiver_id=int(recv_map[recv_label]),
+                        status=status,
+                    )
+                    st.success(f"Created claim #{cid} ({status}).")
 
     with tab_claim:
         claims = run_query(
@@ -362,12 +338,41 @@ def render_manage_data(conn: sqlite3.Connection) -> None:
                 st.caption(f"Current Status: **{current_status}**")
                 new_status = st.selectbox("New Status", ["Pending", "Completed", "Cancelled"])
                 if st.form_submit_button("Update Status"):
-                    conn.execute(
-                        "UPDATE claims SET Status = ? WHERE Claim_ID = ?;",
-                        (new_status, int(claim_id)),
-                    )
-                    conn.commit()
+                    update_claim_status(conn, int(claim_id), new_status)
                     st.success(f"Claim #{claim_id} updated to {new_status}.")
+
+    with tab_partner:
+        p_col, r_col = st.columns(2)
+        with p_col:
+            st.markdown("#### Register Provider")
+            with st.form("add_provider_form"):
+                p_name = st.text_input("Provider Name")
+                p_type = st.selectbox(
+                    "Provider Type", ["Restaurant", "Grocery Store", "Supermarket", "Catering Service"]
+                )
+                p_addr = st.text_input("Address")
+                p_city = st.text_input("City")
+                p_contact = st.text_input("Contact")
+                if st.form_submit_button("Add Provider"):
+                    if not p_name.strip() or not p_city.strip():
+                        st.error("Provider Name and City are required.")
+                    else:
+                        pid = add_provider(conn, p_name, p_type, p_addr, p_city, p_contact)
+                        st.success(f"Registered Provider #{pid}: {p_name.strip()}")
+
+        with r_col:
+            st.markdown("#### Register Receiver")
+            with st.form("add_receiver_form"):
+                r_name = st.text_input("Receiver Name")
+                r_type = st.selectbox("Receiver Type", ["NGO", "Shelter", "Charity", "Individual"])
+                r_city = st.text_input("City", key="recv_city")
+                r_contact = st.text_input("Contact", key="recv_contact")
+                if st.form_submit_button("Add Receiver"):
+                    if not r_name.strip() or not r_city.strip():
+                        st.error("Receiver Name and City are required.")
+                    else:
+                        rid = add_receiver(conn, r_name, r_type, r_city, r_contact)
+                        st.success(f"Registered Receiver #{rid}: {r_name.strip()}")
 
     with tab_delete:
         listings = run_query(
@@ -382,160 +387,27 @@ def render_manage_data(conn: sqlite3.Connection) -> None:
             }
             with st.form("delete_food_form"):
                 target = st.selectbox("Listing to Delete", list(listing_map.keys()))
+                fid = int(listing_map[target])
+                linked = count_linked_claims(conn, fid)
+                if linked:
+                    st.warning(f"This listing has {linked} linked claim(s) that will also be removed.")
                 confirm = st.checkbox("I confirm deleting this food listing")
                 if st.form_submit_button("Delete Listing"):
                     if not confirm:
                         st.warning("Please check the confirmation box first.")
                     else:
-                        fid = int(listing_map[target])
-                        conn.execute("DELETE FROM food_listings WHERE Food_ID = ?;", (fid,))
-                        conn.commit()
-                        st.success(f"Deleted listing #{fid}.")
+                        removed_claims = delete_food_listing(conn, fid, cascade_claims=True)
+                        st.success(
+                            f"Deleted listing #{fid} (and {removed_claims} linked claim(s))."
+                        )
 
 
 def render_insights(conn: sqlite3.Connection) -> None:
     """Render the 13 curated SQL insights."""
     st.subheader("📊 SQL Analysis & Insights")
 
-    insights_queries = {
-        "1️⃣ Food Providers per City": {
-            "query": """
-            SELECT City, COUNT(*) AS total_providers
-            FROM providers
-            GROUP BY City
-            ORDER BY total_providers DESC, City ASC;
-            """,
-            "type": "table",
-        },
-        "2️⃣ Food Receivers per City": {
-            "query": """
-            SELECT City, COUNT(*) AS total_receivers
-            FROM receivers
-            GROUP BY City
-            ORDER BY total_receivers DESC, City ASC;
-            """,
-            "type": "table",
-        },
-        "3️⃣ Food Contribution by Provider Type": {
-            "query": """
-            SELECT p.Type AS provider_type, SUM(f.Quantity) AS total_contribution
-            FROM providers p
-            JOIN food_listings f ON p.Provider_ID = f.Provider_ID
-            GROUP BY p.Type
-            ORDER BY total_contribution DESC;
-            """,
-            "type": "bar",
-        },
-        "4️⃣ Top 5 Receivers by Total Claimed": {
-            "query": """
-            SELECT r.Receiver_ID, r.Name, SUM(f.Quantity) AS total_claimed
-            FROM receivers r
-            JOIN claims c ON r.Receiver_ID = c.Receiver_ID
-            JOIN food_listings f ON c.Food_ID = f.Food_ID
-            WHERE c.Status = 'Completed'
-            GROUP BY r.Receiver_ID, r.Name
-            ORDER BY total_claimed DESC
-            LIMIT 5;
-            """,
-            "type": "table",
-        },
-        "5️⃣ Total Available Food": {
-            "query": "SELECT COALESCE(SUM(Quantity), 0) AS total_available FROM food_listings;",
-            "type": "metric",
-            "metric_col": "total_available",
-        },
-        "6️⃣ City with Highest Food Listings": {
-            "query": """
-            SELECT p.City, COUNT(f.Food_ID) AS total_listings
-            FROM providers p
-            JOIN food_listings f ON p.Provider_ID = f.Provider_ID
-            GROUP BY p.City
-            ORDER BY total_listings DESC
-            LIMIT 1;
-            """,
-            "type": "table",
-        },
-        "7️⃣ Most Common Food Types": {
-            "query": """
-            SELECT Food_Type AS food_type, COUNT(*) AS count_food
-            FROM food_listings
-            GROUP BY Food_Type
-            ORDER BY count_food DESC;
-            """,
-            "type": "bar",
-        },
-        "8️⃣ Food Claims per Item": {
-            "query": """
-            SELECT f.Food_Name, COUNT(c.Claim_ID) AS total_claims
-            FROM claims c
-            JOIN food_listings f ON c.Food_ID = f.Food_ID
-            GROUP BY f.Food_Name
-            ORDER BY total_claims DESC;
-            """,
-            "type": "table",
-        },
-        "9️⃣ Provider with Most Successful Claims": {
-            "query": """
-            SELECT p.Provider_ID, p.Name, COUNT(c.Claim_ID) AS successful_claims
-            FROM claims c
-            JOIN food_listings f ON f.Food_ID = c.Food_ID
-            JOIN providers p ON p.Provider_ID = f.Provider_ID
-            WHERE c.Status = 'Completed'
-            GROUP BY p.Provider_ID, p.Name
-            ORDER BY successful_claims DESC
-            LIMIT 1;
-            """,
-            "type": "table",
-        },
-        "🔟 Claim Status Distribution (%)": {
-            "query": """
-            SELECT Status,
-                   COUNT(*) AS total_claims,
-                   ROUND(COUNT(*) * 100.0 / (SELECT COUNT(*) FROM claims), 2) AS percentage
-            FROM claims
-            GROUP BY Status
-            ORDER BY total_claims DESC;
-            """,
-            "type": "bar",
-        },
-        "11️⃣ Average Quantity Claimed per Receiver": {
-            "query": """
-            SELECT r.Receiver_ID, r.Name, ROUND(AVG(f.Quantity), 2) AS avg_claimed
-            FROM claims c
-            JOIN receivers r ON c.Receiver_ID = r.Receiver_ID
-            JOIN food_listings f ON c.Food_ID = f.Food_ID
-            WHERE c.Status = 'Completed'
-            GROUP BY r.Receiver_ID, r.Name
-            ORDER BY avg_claimed DESC;
-            """,
-            "type": "table",
-        },
-        "12️⃣ Most Claimed Meal Type": {
-            "query": """
-            SELECT f.Meal_Type, SUM(f.Quantity) AS total_claimed
-            FROM claims c
-            JOIN food_listings f ON c.Food_ID = f.Food_ID
-            WHERE c.Status = 'Completed'
-            GROUP BY f.Meal_Type
-            ORDER BY total_claimed DESC
-            LIMIT 1;
-            """,
-            "type": "table",
-        },
-        "13️⃣ Total Quantity Donated by Provider": {
-            "query": """
-            SELECT p.Provider_ID, p.Name, SUM(f.Quantity) AS total_donated
-            FROM providers p
-            JOIN food_listings f ON p.Provider_ID = f.Provider_ID
-            GROUP BY p.Provider_ID, p.Name
-            ORDER BY total_donated DESC;
-            """,
-            "type": "table",
-        },
-    }
-
-    selected_insight = st.sidebar.selectbox("Choose an Insight", list(insights_queries.keys()))
-    data_info = insights_queries[selected_insight]
+    selected_insight = st.sidebar.selectbox("Choose an Insight", list(INSIGHTS_QUERIES.keys()))
+    data_info = INSIGHTS_QUERIES[selected_insight]
     df = run_query(conn, data_info["query"])
 
     if data_info["type"] == "table":

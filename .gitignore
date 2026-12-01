@@ -13,3 +13,7 @@ env/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Auto-generated SQLite DB
+*.db
+
