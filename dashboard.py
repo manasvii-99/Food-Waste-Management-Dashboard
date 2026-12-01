@@ -7,11 +7,13 @@ import streamlit as st
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "food_donation.db"
 
+DATA_DIR = BASE_DIR / "data"
+
 CSV_TABLES = {
-    "providers": BASE_DIR / "providers_data (2).csv",
-    "receivers": BASE_DIR / "receivers_data (1).csv",
-    "food_listings": BASE_DIR / "food_listings_data.csv",
-    "claims": BASE_DIR / "claims_data (1).csv",
+    "providers": DATA_DIR / "providers.csv",
+    "receivers": DATA_DIR / "receivers.csv",
+    "food_listings": DATA_DIR / "food_listings.csv",
+    "claims": DATA_DIR / "claims.csv",
 }
 
 INDEX_STATEMENTS = [
